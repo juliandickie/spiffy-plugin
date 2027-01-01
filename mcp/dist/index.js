@@ -23019,6 +23019,10 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+function envValue(name) {
+  const value = process.env[name]?.trim();
+  return value && !/^\$\{.*\}$/.test(value) ? value : void 0;
+}
 function resolveOpReference(ref) {
   try {
     const out = execFileSync("op", ["read", ref], {
@@ -23057,7 +23061,7 @@ Expected TOML form: api_key = "your_64_character_hex_key"`;
     parsed = import_toml.default.parse(raw);
   } catch (err) {
     throw new Error(
-      `Spiffy config at ${path} exists but is not valid TOML. Underlying error: ${err.message}` + (looksLikeDotenv ? dotenvHint : tomlHint)
+      `Spiffy config at ${path} exists but is not valid TOML. Underlying error: ${err.message.split("\n")[0]}` + (looksLikeDotenv ? dotenvHint : tomlHint)
     );
   }
   if (typeof parsed.api_key === "string" && parsed.api_key.trim() !== "") {
@@ -23069,7 +23073,7 @@ Expected TOML form: api_key = "your_64_character_hex_key"`;
   );
 }
 async function loadConfig() {
-  let raw = process.env.SPIFFY_API_KEY?.trim();
+  let raw = envValue("SPIFFY_API_KEY");
   if (!raw) {
     raw = loadFromTomlFallback()?.trim();
   }
@@ -23083,10 +23087,18 @@ See README for details.`
     );
   }
   const apiKey = raw.startsWith("op://") ? resolveOpReference(raw).trim() : raw;
+  if (/[^\x21-\x7e]/.test(apiKey)) {
+    throw new Error("The Spiffy API key holds a space, a line break or another character that no key has. Copy it again.");
+  }
+  const baseUrl = (envValue("SPIFFY_BASE_URL") ?? "https://api.spiffy.co").replace(/\/+$/, "");
+  if (!/^https:\/\//i.test(baseUrl) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(baseUrl)) {
+    throw new Error("SPIFFY_BASE_URL must start with https://, because the API key is sent to it.");
+  }
   return {
     apiKey,
-    baseUrl: process.env.SPIFFY_BASE_URL?.trim() || "https://api.spiffy.co",
-    dryRun: process.env.SPIFFY_DRY_RUN === "1"
+    baseUrl,
+    // A safety switch must not read "true" as off.
+    dryRun: !/^(0|false|no|off)$/i.test(envValue("SPIFFY_DRY_RUN") ?? "0")
   };
 }
 
@@ -23102,11 +23114,16 @@ var SpiffyError = class extends Error {
 };
 function parseErrorResponse(status, body) {
   if (body && typeof body === "object" && "error" in body) {
+    if (typeof body.error === "string") {
+      const v1 = body;
+      return new SpiffyError(v1.error, status, `HTTP ${status}: ${v1.error_description ?? v1.error}`);
+    }
     const structured = body;
     const code = structured.error?.code ?? "unknown_error";
     const message = structured.error?.message ?? `HTTP ${status}`;
     const details = structured.error?.details;
-    return new SpiffyError(code, status, message, details);
+    const full = details ? `${message} (details: ${JSON.stringify(details)})` : message;
+    return new SpiffyError(code, status, full, details);
   }
   const snippet = typeof body === "string" ? body.slice(0, 200) : JSON.stringify(body).slice(0, 200);
   return new SpiffyError("unknown_error", status, `HTTP ${status}: ${snippet}`);
@@ -23114,6 +23131,7 @@ function parseErrorResponse(status, body) {
 
 // src/client.ts
 var defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+var UNCERTAIN = " Spiffy may still have made this change. Check before you try again.";
 var SpiffyClient = class {
   constructor(config2, fetchImpl = fetch, sleepImpl = defaultSleep) {
     this.config = config2;
@@ -23122,7 +23140,7 @@ var SpiffyClient = class {
   }
   async get(path, params) {
     const url = this.buildUrl(path, params);
-    return this.request(url, { method: "GET" });
+    return this.request(url, { method: "GET" }, true);
   }
   async post(path, body) {
     if (this.config.dryRun) return this.dryRunResponse("POST", path, body);
@@ -23143,7 +23161,7 @@ var SpiffyClient = class {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body)
-    });
+    }, true);
   }
   async put(path, body) {
     if (this.config.dryRun) return this.dryRunResponse("PUT", path, body);
@@ -23187,33 +23205,52 @@ var SpiffyClient = class {
     ).join("&");
     return `${base}?${qs}`;
   }
-  async request(url, init, attempt = 0) {
+  async request(url, init, isRead = false, attempt = 0) {
     const headers = {
       Authorization: `Bearer ${this.config.apiKey}`,
       Accept: "application/json",
       ...init.headers ?? {}
     };
-    const response = await this.fetchImpl(url, { ...init, headers });
-    if (this.shouldRetry(response.status) && attempt < 3) {
-      const delay = this.retryDelayMs(response, attempt);
-      await this.sleepImpl(delay);
-      return this.request(url, init, attempt + 1);
+    let response;
+    try {
+      const redirect = isRead ? "follow" : "manual";
+      response = await this.fetchImpl(url, { ...init, headers, redirect });
+    } catch (err) {
+      if (isRead) throw err;
+      throw new Error(`Spiffy gave no answer: ${err.message}.${UNCERTAIN}`);
     }
     if (!response.ok) {
-      const contentType = response.headers.get("content-type") ?? "";
-      const body = contentType.includes("application/json") ? await response.json() : await response.text();
-      throw parseErrorResponse(response.status, body);
+      const { status } = response;
+      const text = await response.text().catch(() => "");
+      const quotaIsUsedUp = text.includes("monthly_limit_exceeded");
+      if (isRead && (status === 429 && !quotaIsUsedUp || status >= 500) && attempt < 3) {
+        await this.sleepImpl(this.retryDelayMs(response, attempt));
+        return this.request(url, init, isRead, attempt + 1);
+      }
+      let body = text;
+      try {
+        body = JSON.parse(text);
+      } catch {
+      }
+      const error2 = parseErrorResponse(status, body);
+      if (!isRead && (status >= 500 || status < 400)) error2.message += UNCERTAIN;
+      if (!isRead && status === 429 && !quotaIsUsedUp) error2.message += " Nothing was changed. Try again in a minute.";
+      throw error2;
     }
-    if (response.status === 204) return void 0;
-    return await response.json();
-  }
-  shouldRetry(status) {
-    return status === 429 || status >= 500 && status < 600;
+    const empty = init.method === "DELETE" ? void 0 : {};
+    if (response.status === 204) return empty;
+    try {
+      const text = await response.text();
+      return text.trim() || isRead ? JSON.parse(text) ?? empty : empty;
+    } catch (err) {
+      if (isRead) throw err;
+      throw new Error(`Spiffy's answer could not be read: ${err.message}.${UNCERTAIN}`);
+    }
   }
   retryDelayMs(response, attempt) {
     const baseMs = 500 * Math.pow(2, attempt);
     const reset = response.headers.get("X-RateLimit-Reset");
-    if (reset) {
+    if (reset && response.status === 429) {
       const resetMs = Number(reset) * 1e3 - Date.now();
       if (resetMs > 0 && resetMs < 6e4) return resetMs;
     }
@@ -23235,6 +23272,15 @@ function normalizeFilterArgs(args) {
     out[key] = v;
   }
   return out;
+}
+function refuseUnknownArguments(server) {
+  const tool = server.tool.bind(server);
+  server.tool = (...args) => {
+    const registered = tool(...args);
+    const schema = registered.inputSchema;
+    if (schema?.strict) registered.inputSchema = schema.strict();
+    return registered;
+  };
 }
 
 // src/tools/meta.ts
@@ -23351,7 +23397,8 @@ function registerOrderTools(server, client) {
       "filter.customer_id": external_exports.number().int().optional().describe("Filter by customer ID"),
       "filter.created_at.gte": external_exports.string().optional().describe("Created on or after (ISO-8601)"),
       "filter.created_at.lte": external_exports.string().optional().describe("Created on or before (ISO-8601)"),
-      "filter.currency": external_exports.string().optional()
+      "filter.currency": external_exports.string().optional(),
+      "filter.promo_id": external_exports.number().int().optional().describe("Orders placed under this promo (shared or issued code)")
     },
     async (args) => jsonResult(await client.get("/v2/orders/", normalizeFilterArgs(args)))
   );
@@ -23413,7 +23460,7 @@ function registerPaymentTools(server, client) {
   );
   server.tool(
     "payments_list",
-    "List payments. Filter by status ('successful', 'failed', 'refunded') for dashboards.",
+    "List payments. Filter by status ('succeeded', 'failed', 'refunded') for dashboards.",
     {
       page: external_exports.number().int().optional(),
       per_page: external_exports.number().int().optional(),
@@ -23468,23 +23515,368 @@ function registerProductTools(server, client) {
   );
 }
 
+// src/audit.ts
+import { appendFileSync, mkdirSync } from "node:fs";
+import { homedir as homedir2, userInfo } from "node:os";
+import { dirname, join as join2 } from "node:path";
+function escapeField(s) {
+  return s.replace(/\\/g, "\\\\").replace(/\t/g, "\\t").replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/"/g, '\\"');
+}
+function formatAuditLine(entry) {
+  const ts = entry.timestamp.toISOString();
+  const summary = escapeField(entry.summary);
+  return `${ts}	${entry.operator}	${entry.operation}	response_id=${escapeField(entry.responseId)}	summary="${summary}"
+`;
+}
+function auditLogPath() {
+  return join2(homedir2(), ".local", "share", "spiffy-plugin", "audit.log");
+}
+function writeAuditEntry(entry, response) {
+  const result = response && typeof response === "object" ? response : {};
+  if (result.dry_run === true) return;
+  try {
+    const path = auditLogPath();
+    mkdirSync(dirname(path), { recursive: true, mode: 448 });
+    appendFileSync(path, formatAuditLine(entry), { encoding: "utf8", mode: 384 });
+  } catch (err) {
+    result.audit_warning = `The change was made, but the audit log was not written: ${err.message}`;
+    console.error(`[spiffy-mcp] ${result.audit_warning}`);
+  }
+}
+function currentOperator() {
+  try {
+    return userInfo().username;
+  } catch {
+    return process.env.USER ?? "unknown";
+  }
+}
+
+// src/tools/writes.ts
+var WRITE_WARNING = "\u26A0\uFE0F DESTRUCTIVE: This tool writes to Spiffy. Do not call it directly. Use the corresponding /spiffy-* slash command, which presents a confirmation summary to the user before invoking this tool. Direct invocation without human confirmation is a safety violation.";
+function requireConfirmation(confirmed, summary) {
+  if (confirmed !== true) {
+    throw new Error(
+      "confirmed_by_user must be true. This tool can only be called from the /spiffy-* slash command after showing the user a confirmation summary and receiving explicit approval."
+    );
+  }
+  if (!summary || summary.trim().length === 0) {
+    throw new Error(
+      "confirmation_summary must be a non-empty human-readable description of what the user approved."
+    );
+  }
+}
+async function addCustomerNote(client, args) {
+  requireConfirmation(args.confirmed_by_user, args.confirmation_summary);
+  const response = await client.post(`/v2/customers/${args.customer_id}/notes`, { notes: args.notes });
+  const responseId = response.data?.id ?? response.id;
+  writeAuditEntry({
+    timestamp: /* @__PURE__ */ new Date(),
+    operator: currentOperator(),
+    operation: "note.add",
+    summary: args.confirmation_summary,
+    responseId: String(responseId ?? "unknown")
+  }, response);
+  return response;
+}
+async function createPromo(client, args) {
+  requireConfirmation(args.confirmed_by_user, args.confirmation_summary);
+  const { confirmed_by_user: _c, confirmation_summary: _s, ...body } = args;
+  const response = await client.post("/v2/promos/", body);
+  const responseId = response.data?.id ?? response.id;
+  writeAuditEntry({
+    timestamp: /* @__PURE__ */ new Date(),
+    operator: currentOperator(),
+    operation: "promo.create",
+    summary: args.confirmation_summary,
+    responseId: String(responseId ?? "unknown")
+  }, response);
+  return response;
+}
+async function updatePromo(client, args) {
+  requireConfirmation(args.confirmed_by_user, args.confirmation_summary);
+  const { confirmed_by_user: _c, confirmation_summary: _s, id, ...body } = args;
+  const response = await client.put(`/v2/promos/${id}`, body);
+  writeAuditEntry({
+    timestamp: /* @__PURE__ */ new Date(),
+    operator: currentOperator(),
+    operation: "promo.update",
+    summary: args.confirmation_summary,
+    responseId: String(id)
+  }, response);
+  return response;
+}
+var scopeTargetSchema = external_exports.strictObject({
+  type: external_exports.enum(["product", "product_option", "product_option_price"]),
+  id: external_exports.number().int().positive()
+});
+var instant = external_exports.string().datetime({
+  message: "needs a date, a time and a Z, for example 2026-05-16T12:00:00Z"
+});
+function promoFieldShape(nullable2) {
+  const n = (t) => (nullable2 ? t.nullable() : t).optional();
+  return {
+    code: n(external_exports.string().min(1)).describe(
+      "Shared-mode code. Letters and numbers only (no spaces, hyphens or punctuation); Spiffy trims and uppercases it. Not allowed in unique mode."
+    ),
+    name: n(external_exports.string().min(1)).describe(
+      "Merchant-facing name. Required for unique mode; defaults to the code for shared mode."
+    ),
+    application: n(external_exports.enum(["checkouts", "products"])).describe(
+      "checkouts (default): discounts the checkout items it is attached to in the dashboard. products: discounts any checkout line whose product, option or price is in scope_targets, on every checkout, with no attach step. A products promo cannot auto-apply, so the buyer needs the ?c=CODE link or must type the code."
+    ),
+    scope_targets: n(external_exports.array(scopeTargetSchema)).describe(
+      "products application only. [{type: product|product_option|product_option_price, id}]. [] means every product. Spiffy answers PROMO_FOREIGN_TARGET when an id is not a product, option or price on this account."
+    ),
+    onetime_discount_type: n(external_exports.enum(["percent", "amount"])),
+    onetime_discount_offset: n(external_exports.number().nonnegative()).describe(
+      "percent: 0 to 100. amount: smallest currency unit, so $50.00 = 5000."
+    ),
+    subscription_discount_type: n(external_exports.enum(["percent", "amount"])),
+    subscription_discount_offset: n(external_exports.number().nonnegative()).describe(
+      "percent: 0 to 100. amount: smallest currency unit, so $50.00 = 5000."
+    ),
+    subscription_duration_in_months: n(external_exports.number().int().nonnegative()).describe("0 = forever"),
+    starts_at: n(instant).describe(
+      "ISO-8601. The promo is not servable before this instant (status 'scheduled'). Omit for immediately."
+    ),
+    expire_at: n(instant).describe(
+      "ISO-8601. The promo stops working at this instant. To keep it working for a whole day in every time zone, send 12:00:00Z on the day after."
+    ),
+    order_limit: n(external_exports.number().int().nonnegative()).describe(
+      "Max total orders (0 = unlimited). For single-use, set to 1."
+    ),
+    per_customer_limit: n(external_exports.number().int().nonnegative()).describe(
+      "Shared mode: max uses per customer (0 = unlimited). Ignored in unique mode."
+    ),
+    code_prefix: n(external_exports.string()).describe(
+      "Unique mode: 1 to 12 letters or digits prefixed to issued codes (WB gives WB-X8K92F)."
+    ),
+    issue_expiry_days: n(external_exports.number().int().nonnegative()).describe(
+      "Unique mode: issued codes expire this many days after issue (omit = only expire_at applies)."
+    ),
+    is_locked_to_recipient: n(external_exports.boolean()).describe(
+      "Unique mode (default true): an issued code only works for the email it was issued to."
+    )
+  };
+}
+function registerWriteTools(server, client) {
+  server.tool(
+    "customer_add_note",
+    WRITE_WARNING + " Adds a note to a customer record.",
+    {
+      customer_id: external_exports.number().int().describe("Customer ID"),
+      notes: external_exports.string().min(1).describe("Note text (min 1 char)"),
+      confirmed_by_user: external_exports.literal(true).describe(
+        "MUST be literally true. The slash command sets this AFTER user explicitly confirms."
+      ),
+      confirmation_summary: external_exports.string().min(1).describe(
+        `Non-empty human-readable summary the user saw and approved (e.g. 'Add note to Jane Smith: "Called about refund"').`
+      )
+    },
+    async (args) => jsonResult(await addCustomerNote(client, args))
+  );
+  server.tool(
+    "promo_create",
+    WRITE_WARNING + " Creates a promotion (POST /v2/promos). mode 'shared' (default) is one code everyone types; 'unique' has no code of its own and issues one per customer via promo_code_issue. application 'products' with scope_targets works on every checkout selling those products with NO dashboard step. application 'checkouts' (the default) still has to be attached to checkout items in the Spiffy dashboard (see /spiffy-promo for both workflows).",
+    {
+      mode: external_exports.enum(["shared", "unique"]).optional().describe("shared (default) or unique. Cannot be changed after creation."),
+      ...promoFieldShape(false),
+      confirmed_by_user: external_exports.literal(true),
+      confirmation_summary: external_exports.string().min(1)
+    },
+    async (args) => jsonResult(await createPromo(client, args))
+  );
+  server.tool(
+    "promo_update",
+    WRITE_WARNING + " Updates a promotion (PUT /v2/promos/{id}). PARTIAL update: send only the fields to change; an omitted field keeps its value. null clears expire_at and the discount types; on the numeric fields null means 0 (unlimited or forever). mode cannot be changed. Switching application to 'products' on an attached promo answers 409 PROMO_HAS_ATTACHMENTS listing the checkouts; resend with detach: true to remove every attachment.",
+    {
+      id: external_exports.number().int().describe("Promo ID"),
+      ...promoFieldShape(true),
+      detach: external_exports.boolean().optional().describe(
+        "true detaches the promo from every checkout item so application can become 'products'."
+      ),
+      confirmed_by_user: external_exports.literal(true),
+      confirmation_summary: external_exports.string().min(1)
+    },
+    async (args) => jsonResult(await updatePromo(client, args))
+  );
+}
+
 // src/tools/promos.ts
-function registerPromoReadTools(server, client) {
+async function auditedPost(client, path, body, operation, summary) {
+  const response = await client.post(path, body);
+  writeAuditEntry({
+    timestamp: /* @__PURE__ */ new Date(),
+    operator: currentOperator(),
+    operation,
+    summary,
+    responseId: String(response?.data?.id ?? "unknown")
+  }, response);
+  return response;
+}
+async function issuePromoCode(client, args) {
+  requireConfirmation(args.confirmed_by_user, args.confirmation_summary);
+  if (args.customer_id === void 0 === (args.email === void 0)) {
+    throw new Error("Send exactly one of customer_id or email.");
+  }
+  const body = args.customer_id !== void 0 ? { customer_id: args.customer_id } : { email: args.email };
+  return auditedPost(
+    client,
+    `/v2/promos/${args.promo_id}/codes`,
+    body,
+    "promo_code.issue",
+    args.confirmation_summary
+  );
+}
+async function revokePromoCode(client, args) {
+  requireConfirmation(args.confirmed_by_user, args.confirmation_summary);
+  return auditedPost(
+    client,
+    `/v2/promos/${args.promo_id}/codes/${args.code_id}/revoke`,
+    {},
+    "promo_code.revoke",
+    args.confirmation_summary
+  );
+}
+async function reissuePromoCode(client, args) {
+  requireConfirmation(args.confirmed_by_user, args.confirmation_summary);
+  return auditedPost(
+    client,
+    `/v2/promos/${args.promo_id}/codes/${args.code_id}/reissue`,
+    {},
+    "promo_code.reissue",
+    args.confirmation_summary
+  );
+}
+async function checkPromoCode(client, args) {
+  const { code, customer_id, email: email2, ...ctx } = args;
+  const contextKeys = Object.keys(ctx).filter(
+    (k) => ctx[k] !== void 0
+  );
+  if (contextKeys.length > 1) {
+    throw new Error(
+      "Send at most one context: checkout_id, product_id, product_option_id or product_option_price_id."
+    );
+  }
+  const body = { code };
+  if (customer_id !== void 0) body.customer_id = customer_id;
+  if (email2 !== void 0) body.email = email2;
+  if (contextKeys.length === 1) {
+    const k = contextKeys[0];
+    body.context = { [k]: ctx[k] };
+  }
+  return client.postRead("/v2/promos/check", body);
+}
+async function listPromos(client, { search, page, per_page }) {
+  const { data } = await client.get("/v2/promos/");
+  const term = search?.trim().toLowerCase();
+  const found = term ? data.filter(
+    (promo) => [promo.code, promo.name, promo.code_prefix].some((text) => text?.toLowerCase().includes(term))
+  ) : data;
+  const size = per_page ?? (page ? 25 : found.length);
+  const start = ((page ?? 1) - 1) * size;
+  return { total: found.length, data: found.slice(start, start + size) };
+}
+var gate = {
+  confirmed_by_user: external_exports.literal(true),
+  confirmation_summary: external_exports.string().min(1)
+};
+var codeStatus = external_exports.enum(["active", "redeemed", "revoked", "expired"]).optional().describe("Code status. 'expired' means past effective_expires_at.");
+function registerPromoTools(server, client) {
   server.tool(
     "promo_list",
-    "List all promos (code, discount, uses, expiry, is_expired).",
+    "List scheduled, active and expired promos (promo_get also reads a deleted one). An account can have hundreds, so use search or per_page to keep the answer small. Every call takes up to 30 seconds whatever you ask for, so make one good search, not page after page. To see whether one exact code exists, promo_check is faster. total counts every match. Each promo carries code (null for unique mode), name, mode (shared or unique), application (checkouts or products), scope_targets, starts_at, expire_at, status, summary, issued_count, redeemed_count, customer_count and attachments. Amount discounts are in the smallest currency unit (cents).",
     {
-      page: external_exports.number().int().optional(),
-      per_page: external_exports.number().int().optional(),
-      search: external_exports.string().optional()
+      page: external_exports.number().int().positive().optional().describe("25 a page unless per_page says otherwise."),
+      per_page: external_exports.number().int().positive().optional(),
+      search: external_exports.string().optional().describe("Part of the code, the name or the unique-code prefix, in any case.")
     },
-    async (args) => jsonResult(await client.get("/v2/promos/", normalizeFilterArgs(args)))
+    async (args) => jsonResult(await listPromos(client, args))
   );
   server.tool(
     "promo_get",
-    "Get a single promo by ID. Includes ordered_count and is_expired.",
+    "Get a single promo by ID, including a deleted one (status 'inactive'). Returns mode, application, scope_targets, starts_at, status, summary, attachments (the checkout items it is attached to), issued and redeemed counts. Amount discounts are in cents.",
     { id: external_exports.number().int() },
     async (args) => jsonResult(await client.get(`/v2/promos/${args.id}`))
+  );
+  server.tool(
+    "promo_code_list",
+    "List the codes issued for a unique-mode promotion (GET /v2/promos/{id}/codes). Each code carries customer_id, status, effective_expires_at, redeemed_order_id and a promo summary.",
+    {
+      promo_id: external_exports.number().int(),
+      page: external_exports.number().int().optional(),
+      per_page: external_exports.number().int().optional().describe("Max 100"),
+      search: external_exports.string().optional().describe("Search across code"),
+      include: external_exports.string().optional().describe("Comma-separated expansions: customer, promo"),
+      "filter.status": codeStatus,
+      "filter.customer_id": external_exports.number().int().optional(),
+      "filter.code": external_exports.string().optional().describe("Exact code"),
+      "filter.source": external_exports.enum(["dashboard", "api", "action", "system"]).optional()
+    },
+    async ({ promo_id, ...rest }) => jsonResult(
+      await client.get(`/v2/promos/${promo_id}/codes`, normalizeFilterArgs(rest))
+    )
+  );
+  server.tool(
+    "promo_code_get",
+    "Get one issued code by its code id (GET /v2/promos/{id}/codes/{code_id}).",
+    { promo_id: external_exports.number().int(), code_id: external_exports.number().int() },
+    async (args) => jsonResult(
+      await client.get(`/v2/promos/${args.promo_id}/codes/${args.code_id}`)
+    )
+  );
+  server.tool(
+    "customer_promo_codes",
+    "List the promo codes issued to one customer (GET /v2/customers/{id}/promo-codes).",
+    {
+      customer_id: external_exports.number().int(),
+      page: external_exports.number().int().optional(),
+      per_page: external_exports.number().int().optional().describe("Max 100"),
+      "filter.status": codeStatus
+    },
+    async ({ customer_id, ...rest }) => jsonResult(
+      await client.get(
+        `/v2/customers/${customer_id}/promo-codes`,
+        normalizeFilterArgs(rest)
+      )
+    )
+  );
+  server.tool(
+    "promo_check",
+    "Check why a promo code does or does not work (POST /v2/promos/check). Runs every eligibility check, not stopping at the first failure, and returns the resolved promo and code plus checks[] of {check, pass, detail}. Pass customer_id or email to test the recipient lock and per-customer limit. Pass ONE context (checkout_id, product_id, product_option_id or product_option_price_id) to test whether it applies there. Read-only; runs even under dry-run. Run it before giving a customer a code.",
+    {
+      code: external_exports.string().min(1),
+      customer_id: external_exports.number().int().optional(),
+      email: external_exports.string().optional(),
+      checkout_id: external_exports.number().int().optional(),
+      product_id: external_exports.number().int().optional(),
+      product_option_id: external_exports.number().int().optional(),
+      product_option_price_id: external_exports.number().int().optional()
+    },
+    async (args) => jsonResult(await checkPromoCode(client, args))
+  );
+  server.tool(
+    "promo_code_issue",
+    WRITE_WARNING + " Issues a unique code for a unique-mode promotion to one customer (POST /v2/promos/{id}/codes). Send exactly one of customer_id or email; an email with no customer creates a minimal customer record. Idempotent: if the customer already holds an active code it is returned with created: false. Refused for shared, inactive, ended or not-yet-started promos. Spiffy does not email the code.",
+    {
+      promo_id: external_exports.number().int(),
+      customer_id: external_exports.number().int().optional(),
+      email: external_exports.string().optional(),
+      ...gate
+    },
+    async (args) => jsonResult(await issuePromoCode(client, args))
+  );
+  server.tool(
+    "promo_code_revoke",
+    WRITE_WARNING + " Revokes an issued code. Idempotent for a code already revoked or expired. A redeemed code cannot be revoked (409 PROMO_CODE_NOT_ACTIVE).",
+    { promo_id: external_exports.number().int(), code_id: external_exports.number().int(), ...gate },
+    async (args) => jsonResult(await revokePromoCode(client, args))
+  );
+  server.tool(
+    "promo_code_reissue",
+    WRITE_WARNING + " Revokes an issued code and issues a replacement to the same customer. Returns {data, replaced, created}; if the customer already holds another active code, that code is returned with created: false. A redeemed code cannot be reissued (409).",
+    { promo_id: external_exports.number().int(), code_id: external_exports.number().int(), ...gate },
+    async (args) => jsonResult(await reissuePromoCode(client, args))
   );
 }
 
@@ -23527,7 +23919,7 @@ function registerAffiliateTools(server, client) {
 // src/tools/checkouts.ts
 var CHECKOUT_STATUS_WARNING = "IMPORTANT - status field semantics. `status: \"active\"` means the checkout record exists in admin and is not soft-deleted. It does NOT necessarily mean the checkout is publicly purchasable, in a current funnel, or being actively promoted. A team may have stopped linking to it from sales pages while leaving the API status as active. To determine 'currently publicly sold', cross-reference active checkouts against the merchant's main-website sales pages.";
 var CHECKOUT_PRODUCT_INDEPENDENCE_NOTE = "Checkouts can exist WITHOUT a product wrapper (v1 legacy pattern). Conversely, products can exist without active checkouts (grandfathered subscription delivery). Always treat the checkout id as the canonical identifier for a commerce surface, not the product id.";
-var CHECKOUT_LIST_DESCRIPTION = "List checkouts (the buyer-facing commerce surfaces). Hits the v1 endpoint because Spiffy has no /v2/checkouts at time of writing. \n\nResponse shape (v1 pagination, differs from v2 list endpoints): `{ count: <total>, page: <current>, checkouts: [{ id, status, name, url_slug }] }`. Iterate by incrementing `page` until you have accumulated `count` items. There is no per_page parameter (page size is fixed at ~50). \n\nEach checkout returns only 4 fields. There is no GET /v1/checkouts/{id} endpoint (404 if you try). To get richer detail (pricing, options), find the checkout's parent product via `products_list` / `product_get` and read the nested `checkouts[]` array. \n\n" + CHECKOUT_STATUS_WARNING + "\n\n" + CHECKOUT_PRODUCT_INDEPENDENCE_NOTE;
+var CHECKOUT_LIST_DESCRIPTION = "List checkouts (the buyer-facing commerce surfaces). Hits the v1 endpoint, which lists active, expired and deleted checkouts (/v2/checkouts lists active only by default). Use it to find a checkout id from its url_slug. \n\nResponse shape (v1 pagination, differs from v2 list endpoints): `{ count: <total>, page: <current>, checkouts: [{ id, status, name, url_slug }] }`. Iterate by incrementing `page` until you have accumulated `count` items. There is no per_page parameter (page size is fixed at ~50). \n\nEach checkout returns only 4 fields. For detail, including the line items and the product behind each one, call `checkout_get` with the id. \n\n" + CHECKOUT_STATUS_WARNING + "\n\n" + CHECKOUT_PRODUCT_INDEPENDENCE_NOTE;
 var CHECKOUT_FILTER_DESCRIPTION = "Optional status filter. Applied client-side because Spiffy v1 does not support ?status= as a server-side query parameter. Values: 'active', 'expired', 'deleted'. REMINDER: 'active' here means 'exists in admin', NOT 'publicly purchasable' (see status semantics warning).";
 async function listCheckouts(client, args) {
   const params = {};
@@ -23539,7 +23931,8 @@ async function listCheckouts(client, args) {
   if (!args.status) return response;
   return {
     ...response,
-    checkouts: response.checkouts.filter((c) => c.status === args.status)
+    checkouts: response.checkouts.filter((c) => c.status === args.status),
+    note: `count is the total for every status, not only '${args.status}'. This page held ${response.checkouts.length} checkouts before the filter. Read on until a page holds 0.`
   };
 }
 function registerCheckoutTools(server, client) {
@@ -23552,111 +23945,16 @@ function registerCheckoutTools(server, client) {
     },
     async (args) => jsonResult(await listCheckouts(client, args))
   );
-}
-
-// src/audit.ts
-import { appendFileSync, mkdirSync } from "node:fs";
-import { homedir as homedir2, userInfo } from "node:os";
-import { dirname, join as join2 } from "node:path";
-function escapeField(s) {
-  return s.replace(/\\/g, "\\\\").replace(/\t/g, "\\t").replace(/\n/g, "\\n").replace(/"/g, '\\"');
-}
-function formatAuditLine(entry) {
-  const ts = entry.timestamp.toISOString();
-  const summary = escapeField(entry.summary);
-  return `${ts}	${entry.operator}	${entry.operation}	response_id=${entry.responseId}	summary="${summary}"
-`;
-}
-function auditLogPath() {
-  return join2(homedir2(), ".local", "share", "spiffy-plugin", "audit.log");
-}
-function writeAuditEntry(entry) {
-  const path = auditLogPath();
-  mkdirSync(dirname(path), { recursive: true });
-  appendFileSync(path, formatAuditLine(entry), "utf8");
-}
-function currentOperator() {
-  try {
-    return userInfo().username;
-  } catch {
-    return process.env.USER ?? "unknown";
-  }
-}
-
-// src/tools/writes.ts
-var WRITE_WARNING = "\u26A0\uFE0F DESTRUCTIVE: This tool writes to Spiffy. Do not call it directly. Use the corresponding /spiffy-* slash command, which presents a confirmation summary to the user before invoking this tool. Direct invocation without human confirmation is a safety violation.";
-function requireConfirmation(confirmed, summary) {
-  if (confirmed !== true) {
-    throw new Error(
-      "confirmed_by_user must be true. This tool can only be called from the /spiffy-* slash command after showing the user a confirmation summary and receiving explicit approval."
-    );
-  }
-  if (!summary || summary.trim().length === 0) {
-    throw new Error(
-      "confirmation_summary must be a non-empty human-readable description of what the user approved."
-    );
-  }
-}
-async function addCustomerNote(client, args) {
-  requireConfirmation(args.confirmed_by_user, args.confirmation_summary);
-  const response = await client.post(`/v2/customers/${args.customer_id}/notes`, { notes: args.notes });
-  const responseId = response.data?.id ?? response.id;
-  writeAuditEntry({
-    timestamp: /* @__PURE__ */ new Date(),
-    operator: currentOperator(),
-    operation: "note.add",
-    summary: args.confirmation_summary,
-    responseId: String(responseId ?? "unknown")
-  });
-  return response;
-}
-async function createPromo(client, args) {
-  requireConfirmation(args.confirmed_by_user, args.confirmation_summary);
-  const { confirmed_by_user: _c, confirmation_summary: _s, ...body } = args;
-  const response = await client.post("/v2/promos/", body);
-  const responseId = response.data?.id ?? response.id;
-  writeAuditEntry({
-    timestamp: /* @__PURE__ */ new Date(),
-    operator: currentOperator(),
-    operation: "promo.create",
-    summary: args.confirmation_summary,
-    responseId: String(responseId ?? "unknown")
-  });
-  return response;
-}
-function registerWriteTools(server, client) {
   server.tool(
-    "customer_add_note",
-    WRITE_WARNING + " Adds a note to a customer record.",
+    "checkout_get",
+    "Get one checkout by id (GET /v2/checkouts/{id}). Returns url_slug, internal_name, offer_name, hosted_url, status, expire_at and order_limit. With include='items' it also returns items[]: each line's source (checkout_item or block_item), amount (cents), product_id, product_option_id and product_option_price_id. A paid line (amount > 0) with product_id null has no Spiffy product behind it, so a products-scoped promo cannot reach it and the promo must be attached in the dashboard instead.",
     {
-      customer_id: external_exports.number().int().describe("Customer ID"),
-      notes: external_exports.string().min(1).describe("Note text (min 1 char)"),
-      confirmed_by_user: external_exports.literal(true).describe(
-        "MUST be literally true. The slash command sets this AFTER user explicitly confirms."
-      ),
-      confirmation_summary: external_exports.string().min(1).describe(
-        `Non-empty human-readable summary the user saw and approved (e.g. 'Add note to Jane Smith: "Called about refund"').`
-      )
+      id: external_exports.number().int(),
+      include: external_exports.literal("items").optional().describe("'items' adds the line items with their product ids")
     },
-    async (args) => jsonResult(await addCustomerNote(client, args))
-  );
-  server.tool(
-    "promo_create",
-    WRITE_WARNING + " Creates a promo code. Only the bare promo is created; linking to checkouts and scoping to products must be done in the Spiffy dashboard after creation (see /spiffy-promo command for the full workflow).",
-    {
-      code: external_exports.string().min(1).describe("Promo code (will be uppercased by Spiffy)"),
-      onetime_discount_type: external_exports.enum(["percent", "amount"]).optional(),
-      onetime_discount_offset: external_exports.number().optional(),
-      subscription_discount_type: external_exports.enum(["percent", "amount"]).optional(),
-      subscription_discount_offset: external_exports.number().optional(),
-      subscription_duration_in_months: external_exports.number().optional().describe("0 = forever"),
-      expire_at: external_exports.string().optional().describe("ISO-8601 expiry"),
-      order_limit: external_exports.number().optional().describe("Max total orders (0 = unlimited). For single-use, set to 1."),
-      per_customer_limit: external_exports.number().optional(),
-      confirmed_by_user: external_exports.literal(true),
-      confirmation_summary: external_exports.string().min(1)
-    },
-    async (args) => jsonResult(await createPromo(client, args))
+    async ({ id, include }) => jsonResult(
+      await client.get(`/v2/checkouts/${id}`, include ? { include } : void 0)
+    )
   );
 }
 
@@ -23692,13 +23990,13 @@ function registerAnalyticsTools(server, client) {
       objId: external_exports.string().optional().describe("Checkout or product ID when object is not 'account'"),
       metrics: external_exports.array(external_exports.string()).min(1).describe("Metric names, e.g. ['revenue', 'orders']"),
       groupBy: external_exports.string().describe("'interval' for a time series, or a dimension name"),
-      period: external_exports.object({
+      period: external_exports.strictObject({
         start: external_exports.string().describe("UTC ISO 8601 start"),
         end: external_exports.string().describe("UTC ISO 8601 end")
       }).describe("Query window (UTC ISO 8601)"),
       compare: external_exports.union([
         external_exports.literal("previous_period"),
-        external_exports.object({ start: external_exports.string(), end: external_exports.string() })
+        external_exports.strictObject({ start: external_exports.string(), end: external_exports.string() })
       ]).optional().describe("'previous_period' or an explicit {start, end} window"),
       grouping: external_exports.enum(["day", "week", "month"]).optional().describe("Bucket size when groupBy is 'interval'"),
       touch: external_exports.enum(["first", "last"]).optional().describe("Attribution touch model for dimension breakdowns")
@@ -23708,13 +24006,13 @@ function registerAnalyticsTools(server, client) {
 }
 
 // src/tools/reports.ts
-var reportFilterSchema = external_exports.object({
+var reportFilterSchema = external_exports.strictObject({
   name: external_exports.string().describe("Filter name from report_types_list"),
   comparison: external_exports.string().describe("Comparison operator, e.g. 'eq', 'in'"),
   values: external_exports.array(external_exports.unknown()).optional(),
   value: external_exports.unknown().optional()
 });
-var reportUserSchema = external_exports.object({
+var reportUserSchema = external_exports.strictObject({
   user_id: external_exports.number().int().optional(),
   email: external_exports.string().optional()
 });
@@ -23742,7 +24040,7 @@ async function createReport(client, args) {
     operation: "report.create",
     summary: args.confirmation_summary,
     responseId: String(responseId ?? "unknown")
-  });
+  }, response);
   return response;
 }
 async function updateReport(client, args) {
@@ -23761,20 +24059,23 @@ async function updateReport(client, args) {
     operation: "report.update",
     summary: args.confirmation_summary,
     responseId: String(responseId ?? report_id)
-  });
+  }, response);
   return response;
 }
 async function deleteReport(client, args) {
   requireConfirmation(args.confirmed_by_user, args.confirmation_summary);
-  const response = await client.delete(`/v2/reports/${args.report_id}`);
+  const response = await client.delete(`/v2/reports/${args.report_id}`) ?? {
+    deleted: true,
+    report_id: args.report_id
+  };
   writeAuditEntry({
     timestamp: /* @__PURE__ */ new Date(),
     operator: currentOperator(),
     operation: "report.delete",
     summary: args.confirmation_summary,
     responseId: String(args.report_id)
-  });
-  return response ?? { deleted: true, report_id: args.report_id };
+  }, response);
+  return response;
 }
 async function createReportRun(client, args) {
   return client.post(`/v2/reports/${args.report_id}/runs`, {});
@@ -23939,7 +24240,7 @@ async function createCustomerMagicLink(client, args) {
     operation: "login.customer_magic_link",
     summary: args.confirmation_summary,
     responseId: `customer_${args.customer_id}`
-  });
+  }, response);
   return response;
 }
 async function createCustomerMagicLinkByEmail(client, args) {
@@ -23956,7 +24257,7 @@ async function createCustomerMagicLinkByEmail(client, args) {
     operation: "login.customer_magic_link_by_email",
     summary: args.confirmation_summary,
     responseId: args.email
-  });
+  }, response);
   return response;
 }
 async function createAffiliateMagicLink(client, args) {
@@ -23971,7 +24272,7 @@ async function createAffiliateMagicLink(client, args) {
     operation: "login.affiliate_magic_link",
     summary: args.confirmation_summary,
     responseId: `affiliate_${args.affiliate_id}`
-  });
+  }, response);
   return response;
 }
 function registerLoginTools(server, client) {
@@ -24068,15 +24369,16 @@ async function main() {
   }
   const server = new McpServer({
     name: "spiffy",
-    version: "0.3.0"
+    version: "0.4.0"
   });
+  refuseUnknownArguments(server);
   registerMetaTools(server, client);
   registerCustomerTools(server, client);
   registerOrderTools(server, client);
   registerSubscriptionTools(server, client);
   registerPaymentTools(server, client);
   registerProductTools(server, client);
-  registerPromoReadTools(server, client);
+  registerPromoTools(server, client);
   registerAffiliateTools(server, client);
   registerCheckoutTools(server, client);
   registerWriteTools(server, client);
